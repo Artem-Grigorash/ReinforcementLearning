@@ -1,0 +1,29 @@
+type: marketplace
+title: Reinforcement Learning
+language: English
+summary: "Imitation learning and policy gradients, with agents for Go, Crafter,\n\
+  CartPole and MiniGrid.\n\nThis course contains practice tasks taught on JetBrains'\
+  \ CSAI department of \nNeapolis University of Pafos (NUP), Cyprus.\n"
+programming_language: Python
+programming_language_version: 3.12
+environment: unittest
+content:
+  - source
+  - 1. Imitation Learning
+additional_files:
+  - name: requirements.txt
+  - name: utils/hidden.py
+  - name: utils/__init__.py
+  - name: utils/cards.py
+  - name: utils/checker.py
+  - name: utils/nb_executor.py
+  - name: utils/run_checks.py
+  - name: utils/prepublish.py
+  - name: source/__init__.py
+  - name: go/test_progress.py
+  - name: uv.lock
+mode: Study
+vendor:
+  name: "Mikhail Romanov, PhD"
+  email: romanov.michael.v@gmail.com
+yaml_version: 6

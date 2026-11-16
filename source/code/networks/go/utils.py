@@ -1,0 +1,91 @@
+import numpy as np
+import torch
+import source
+
+from ... import rl
+from ...simulators import go_env
+
+def choose_action(policy, board, T=0):
+    """Choose a legal action of ``policy`` for one ``(9, 9)`` board.
+
+    The plan:
+    - infers the policy
+    - masks illegal moves
+    - samples from resulting logits (should use rl.utils.sample_action)
+
+    Parameters
+    ----------
+    policy : torch.nn.Module
+        Maps a board to the logits of all actions.
+    board : numpy.ndarray
+        Board of shape ``(9, 9)`` from the point of view of the player to move.
+    T : float
+        Temperature of the choice, see ``rl.utils.sample_action``. ``T = 0``
+        always takes the most likely action.
+
+    Returns
+    -------
+    int
+        Index of the chosen action.
+    """
+    ## YOUR CODE HERE
+    action = 0
+    tensor = torch.as_tensor(board).long()[None]
+    with torch.no_grad():
+        logits = policy(tensor)[0]
+        b = torch.as_tensor(go_env.legal_mask(board))
+        logits = torch.where(b, logits, -torch.inf)
+    return rl.utils.sample_action(logits, T=T)
+
+
+def _symmetry_permutations(size=go_env.BOARD_SIZE):
+    """The 8 symmetries of the board (4 rotations, each with and without a reflection).
+
+    Row ``s`` of ``points`` maps the points of a transformed board to the
+    points of the original one: ``new.flatten()[p] = old.flatten()[points[s, p]]``.
+    Row ``s`` of ``actions`` maps the actions the other way: an action ``a`` of
+    the original board is ``actions[s, a]`` on the transformed one. The pass
+    (the last action) stays the pass.
+    """
+    grid = torch.arange(size * size).reshape(size, size)
+    points = []
+    for k in range(4):
+        rotated = torch.rot90(grid, k)
+        points += [rotated.flatten(), rotated.T.flatten()]
+    points = torch.stack(points)
+    actions = torch.cat(
+        [points.argsort(dim=1), torch.full((len(points), 1), size * size)], dim=1)
+    return points, actions
+
+
+def make_random_symmetry(seed=0):
+    """Build a ``batch_transform`` for ``rl.trainer.train_imitation_learning``.
+
+    Every board of a batch gets one of the 8 symmetries of the board, chosen at
+    random, and the expert's action is moved with it. A rotated or reflected
+    position with the same move is as good a demonstration as the original, so
+    the network sees 8 times more different positions and remembers single
+    games less.
+
+    Parameters
+    ----------
+    seed : int
+        Seed of the choice of the symmetries.
+
+    Returns
+    -------
+    callable
+        Function of ``(boards, actions)``: boards ``(N, 9, 9)`` and actions
+        ``(N,)`` on any device, returns both transformed.
+    """
+    generator = torch.Generator().manual_seed(seed)
+    point_maps, action_maps = _symmetry_permutations()
+
+    def transform(boards, actions):
+        symmetry = torch.randint(len(point_maps), (len(boards),), generator=generator)
+        points = point_maps[symmetry].to(boards.device)
+        flat = boards.flatten(start_dim=1).gather(1, points)
+        new_actions = action_maps[symmetry].to(actions.device).gather(1, actions[:, None])[:, 0]
+        return flat.reshape(boards.shape), new_actions
+
+    return transform
