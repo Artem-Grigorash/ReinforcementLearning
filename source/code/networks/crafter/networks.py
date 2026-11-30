@@ -71,8 +71,12 @@ class  ConvNet(nn.Module):
         ## YOUR CODE HERE
         ## Initialize the necessary layers
         # Let the unfinished student scaffold reach the grading checks.
-        if not any(True for _ in self.parameters()):
-            self._placeholder = nn.Parameter(torch.zeros(()))
+        self.input = nn.Conv2d(in_channels, mid_channels, kernel_size=1)
+        self.body = source.code.networks.core.modules.ResNet([mid_channels], **kwargs)
+        if self.head == "mean":
+            self.classifier = nn.Linear(mid_channels, self.num_actions)
+        else:
+            self.classifier = nn.Linear(mid_channels * view_size * view_size, self.num_actions)
 
     def __call__(self, signal):
         """Compute the logits of all actions for a batch of observations.
@@ -88,7 +92,13 @@ class  ConvNet(nn.Module):
             Logits of shape ``(N, num_actions)``.
         """
         # Placeholder: no preference, so that the notebook runs before the network is written.
-        logits = torch.zeros(signal.shape[0], self.num_actions)
         ## YOUR CODE HERE
         ## Code the forward pass of the network
+        ins = self.input(signal)
+        body = self.body(ins)
+        if self.head == "mean":
+            features = body.mean(dim=(2, 3))
+        else:
+            features = body.flatten(start_dim=1)
+        logits = self.classifier(features)
         return logits

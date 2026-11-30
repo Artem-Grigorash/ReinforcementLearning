@@ -358,6 +358,191 @@ def print_report(report: typing.List[typing.Dict[str, typing.Any]]) -> None:
             print(entry['status'])
 
 
+_PROGRESS_SHOWN_FAILURES = 3
+_PROGRESS_LINE_WIDTH = 100
+
+
+def _tensors_to_numpy(value: typing.Any) -> typing.Any:
+    """Detach every torch tensor nested in ``value`` and turn it into numpy."""
+    if torch is not None and isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    if isinstance(value, dict):
+        return {key: _tensors_to_numpy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_tensors_to_numpy(item) for item in value)
+    return value
+
+
+def _format_value(value: np.ndarray | None) -> str:
+    """Show a value in at most ~40 characters: scalars as-is, arrays abridged."""
+    if value is None:
+        return 'None'
+    if value.size == 1:
+        item = value.reshape(-1)[0].item()
+        text = f'{item:.4g}' if isinstance(item, float) else repr(item)
+    else:
+        text = np.array2string(value, threshold=6, edgeitems=2, precision=4,
+                               separator=', ')
+    text = ' '.join(text.split())
+    return text if len(text) <= 40 else text[:39] + '…'
+
+
+def _describe_mismatch(expected: np.ndarray | None,
+                       received: np.ndarray | None) -> str:
+    """Say in one short phrase how ``received`` differs from ``expected``."""
+    if expected is None or received is None:
+        return f'expected {_format_value(expected)}, got {_format_value(received)}'
+    if expected.dtype.kind in 'USOb' or received.dtype.kind in 'USOb':
+        return f'expected {_format_value(expected)}, got {_format_value(received)}'
+    if np.atleast_1d(expected).shape != np.atleast_1d(received).shape:
+        return f'shape {received.shape} instead of {expected.shape}'
+    if expected.dtype != received.dtype:
+        return f'type {received.dtype} instead of {expected.dtype}'
+    if not (np.isfinite(expected).all() and np.isfinite(received).all()):
+        return 'contains NaN or Inf'
+    if expected.size == 0:
+        return f'expected an empty array, got {received.size} values'
+    mismatch = float(np.abs(received.astype(float) - expected.astype(float)).max())
+    if expected.size == 1:
+        shown_expected, shown_received = _format_value(expected), _format_value(received)
+        if shown_expected == shown_received:  # differs beyond the shown digits
+            return f'expected {shown_expected}, got {shown_received} (off by {mismatch:.2g})'
+        return f'expected {shown_expected}, got {shown_received}'
+    return f'values off by up to {mismatch:.3g}'
+
+
+def print_progress(
+        title: str,
+        answer: typing.Dict[str, typing.Any],
+        prefixes: typing.Sequence[str],
+        is_small_run: bool,
+        answer_path: str | Path = 'yanswer.npz') -> None:
+    """
+    Print how one notebook step compares with the public answer key.
+
+    Only the answer keys whose names start with one of ``prefixes`` are
+    compared, with the same rules as the grader (``run_checks``). Torch
+    tensors in ``answer`` are detached and converted to numpy first. The
+    public key matches the small run only, so a full run prints a note
+    instead of a comparison.
+
+    Parameters
+    ----------
+    title : str
+        Step name printed as the heading, e.g. ``'Task 1: Load the Data'``.
+    answer : dict
+        The notebook's answer so far; it is not modified.
+    prefixes : sequence of str
+        Starts of the flattened answer keys that belong to this step,
+        e.g. ``('X_train', 'X_valid')``.
+    is_small_run : bool
+        Whether the notebook runs the small configuration the public
+        answer key was made with.
+    answer_path : str or Path
+        Public answer key next to the notebook.
+
+    Returns
+    -------
+    None
+        The result is printed: a pass line, or the number of failing
+        checks and the first three of them, one line each.
+
+    If the public answer has no key for this step yet (the file is older
+    than the notebook), a note is printed instead of a comparison; the
+    next grading run writes a fresh file.
+
+    Examples
+    --------
+    With ``yanswer.npz`` holding ``{'seed_check': [0.84, 0.76]}``:
+
+    >>> print_progress('Task 0: Seeds', {'seed_check': [0.84, 0.76]},
+    ...                prefixes=('seed_check',), is_small_run=True)
+    Task 0: Seeds
+      ✓ public checks pass (2 of 2)
+    """
+    print(title)
+    if not is_small_run:
+        print('  – full run: public answers match the small run only'
+              ' (IS_UNITTEST = True)')
+        return
+    if not Path(answer_path).is_file():
+        print(f'  – no public answers to compare with ({Path(answer_path).name} is missing)')
+        return
+
+    prefixes = tuple(prefixes)
+    expected = {key: value for key, value in load_answer(answer_path).items()
+                if key.startswith(prefixes)}
+    if not expected:
+        print(f'  – no public answers for this step in {Path(answer_path).name} yet;'
+              ' the next check of the task refreshes it')
+        return
+
+    test_info = 'public'
+    received = normalize_answer(_tensors_to_numpy(answer))
+    report = run_checks(received, expected, test_info=test_info,
+                        report_fails_only=False, include_explanations=False)
+    failures = [entry for entry in report if not entry['ok']]
+    if not failures:
+        print(f'  ✓ public checks pass ({len(report)} of {len(report)})')
+        return
+
+    # run_checks' default tolerance, which the grader uses too.
+    print(f'  ✗ public checks fail ({len(failures)} of {len(report)};'
+          ' numbers must match within 1e-4)')
+    for entry in failures[:_PROGRESS_SHOWN_FAILURES]:
+        key = entry['name'].removeprefix(test_info + ANSWER_KEY_SEPARATOR)
+        if key in received:
+            reason = _describe_mismatch(expected[key], received[key])
+        else:
+            reason = 'missing from your answer'
+        line = f'    {key}: {reason}'
+        if len(line) > _PROGRESS_LINE_WIDTH:
+            line = line[:_PROGRESS_LINE_WIDTH - 1] + '…'
+        print(line)
+    hidden_count = len(failures) - _PROGRESS_SHOWN_FAILURES
+    if hidden_count > 0:
+        print(f'    … and {hidden_count} more')
+
+
+def save_answer(answer: typing.Dict[str, typing.Any],
+                filename: str | Path | None = None) -> None:
+    """
+    Save a notebook's answer for grading, naming every value left out.
+
+    Torch tensors are detached and converted to numpy, then the answer is
+    flattened like ``normalize_answer`` does. An ``.npz`` file cannot hold
+    ``None`` or arbitrary Python objects, so such values are not saved;
+    their keys are printed instead of being dropped silently.
+
+    Parameters
+    ----------
+    answer : dict
+        The notebook's answer; it is not modified.
+    filename : str or Path, optional
+        Where to save. Defaults to ``answer.npz`` in ``get_data_dir()``,
+        the file the grader reads.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> save_answer({'loss': 0.25, 'optimizer_defaults': {'fused': None}})
+    Not saved (an .npz file cannot hold these values): optimizer_defaults -> fused
+    """
+    flat_answer = normalize_answer(_tensors_to_numpy(answer))
+    savable = {key: value for key, value in flat_answer.items()
+               if value is not None and value.dtype != object}
+    left_out = [key for key in flat_answer if key not in savable]
+    if left_out:
+        print('Not saved (an .npz file cannot hold these values): '
+              + ', '.join(left_out))
+    if filename is None:
+        filename = get_data_dir() / 'answer.npz'
+    save_npz(savable, filename)
+
+
 def get_teacher_path(task_path: str, fname: str = 'answer_benchmark.npz'):
     return Path(task_path) / fname
 

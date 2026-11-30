@@ -9,7 +9,7 @@ import torch
 from torch.optim import swa_utils
 
 from ..progress import ProgressBar
-from . import utils
+from . import tasks, utils
 
 
 def at_epoch_end(epoch_callback, steps_per_epoch):
@@ -40,6 +40,14 @@ def at_epoch_end(epoch_callback, steps_per_epoch):
     return call_at_epoch_end
 
 
+def _cpu_copy(policy):
+    """A deep copy of ``policy`` on the CPU: snapshots are kept and games are played there.
+
+    The policy itself stays where it is, on the training device.
+    """
+    return copy.deepcopy(policy).to("cpu")
+
+
 def make_snapshot_callback(policy, snapshots, every):
     """Build an ``epoch_callback`` that keeps copies of the policy.
 
@@ -51,7 +59,8 @@ def make_snapshot_callback(policy, snapshots, every):
     policy : torch.nn.Module
         The policy that is being trained.
     snapshots : dict
-        Filled in place: ``snapshots[num_epochs]`` is a deep copy of ``policy``.
+        Filled in place: ``snapshots[num_epochs]`` is a deep copy of ``policy``
+        on the CPU, ready to play games, whatever device the training uses.
     every : int
         Keep a copy after every ``every`` epochs.
 
@@ -66,7 +75,7 @@ def make_snapshot_callback(policy, snapshots, every):
     def keep_snapshot(num_epochs, *numbers):
         # The numbers of an iteration callback (mean return, loss) are not needed.
         if num_epochs % every == 0:
-            snapshots[num_epochs] = copy.deepcopy(policy)
+            snapshots[num_epochs] = _cpu_copy(policy)
 
     return keep_snapshot
 
@@ -74,8 +83,9 @@ def make_snapshot_callback(policy, snapshots, every):
 def make_best_model_callback(policy, score, every=1, history=None):
     """Build an ``epoch_callback`` that keeps only the best weights of the policy.
 
-    Every ``every`` epochs the policy is scored with ``score(policy)``, for
-    example the reward of validation games; a higher score is better. Only the
+    Every ``every`` epochs a CPU copy of the policy is scored with
+    ``score(copy)``, for example the reward of validation games (games run on
+    the CPU, the policy stays on the training device); a higher score is better. Only the
     weights with the highest score so far are kept, one copy in total. After
     the training, ``restore()`` puts them back into ``policy``, so the trained
     policy is the best one, not the last one. When two scores are equal, the
@@ -122,15 +132,16 @@ def make_best_model_callback(policy, score, every=1, history=None):
         # The numbers of an iteration callback (mean return, loss) are not needed.
         if num_epochs % every != 0:
             return
-        policy.eval()
-        value = float(score(policy))
-        policy.eval()
+        # The games of the score run on the CPU; the policy stays on the training device.
+        candidate = _cpu_copy(policy)
+        candidate.eval()
+        value = float(score(candidate))
         if history is not None:
             history["score_epoch"].append(num_epochs)
             history["score"].append(value)
         if best["score"] is None or value > best["score"]:
             best["score"], best["epoch"] = value, num_epochs
-            best_weights["state"] = copy.deepcopy(policy.state_dict())
+            best_weights["state"] = candidate.state_dict()
 
     def restore():
         if "state" not in best_weights:
@@ -178,7 +189,8 @@ def make_ema_callback(policy, decay=0.9):
     )
 
     def update_average(num_epochs):
-        averaged_policy.update_parameters(policy)
+        # The average lives on the CPU, where the policy was when it was built.
+        averaged_policy.update_parameters(_cpu_copy(policy))
 
     return update_average, averaged_policy
 
@@ -271,15 +283,15 @@ def _in_notebook():
     return shell is not None and "IPKernelApp" in shell.config
 
 
-def make_live_plot_callback(step_losses, history, steps_per_epoch=None, every_seconds=5.0):
+def make_live_plot_callback(step_losses, history, steps_per_epoch=None):
     """Build an ``epoch_callback`` that shows the curves of the training live.
 
     One figure in the notebook (the curves of ``rl.utils.plot_training``: the
     loss of every step, and the loss and the accuracy on the training and on
-    the validation data after every epoch) is redrawn in place during the
-    training: at most every ``every_seconds`` through the ``step`` attribute
-    (a ``step_callback``), and after every epoch. Outside a notebook nothing
-    is shown.
+    the validation data after every epoch) is redrawn in place after every
+    epoch, and only then: redrawing it during the steps sends a new picture to
+    the notebook every few seconds, which slows long trainings down. Outside a
+    notebook nothing is shown.
 
     Parameters
     ----------
@@ -292,24 +304,22 @@ def make_live_plot_callback(step_losses, history, steps_per_epoch=None, every_se
     steps_per_epoch : int, optional
         Optimization steps of one epoch, to place the epochs on the step axis
         before the training ends.
-    every_seconds : float
-        Minimal time between two redraws during the steps.
 
     Returns
     -------
     callable
-        Function of ``num_epochs``, one of the ``epoch_callbacks``; its
-        attribute ``step``, a function of ``(num_steps, loss)``, is one of the
-        ``step_callbacks``.
+        Function of ``num_epochs``, one of the ``epoch_callbacks``. Its
+        attribute ``step``, a function of ``(num_steps, loss)``, does nothing;
+        notebooks that pass it among the ``step_callbacks`` keep working.
 
     Examples
     --------
     >>> live = make_live_plot_callback(step_losses, history, steps_per_epoch=1053)
     >>> train_imitation_learning(..., epoch_callbacks=[validate, live],
-    ...                          step_callbacks=[make_loss_recorder(step_losses), live.step])
+    ...                          step_callbacks=[make_loss_recorder(step_losses)])
     """
     enabled = _in_notebook()
-    state = {"figure": None, "handle": None, "last_draw": -float("inf")}
+    state = {"figure": None, "handle": None}
 
     def redraw():
         if not enabled:
@@ -327,14 +337,12 @@ def make_live_plot_callback(step_losses, history, steps_per_epoch=None, every_se
             state["handle"] = display(state["figure"], display_id=True)
         else:
             state["handle"].update(state["figure"])
-        state["last_draw"] = time.monotonic()
 
     def show(num_epochs):
         redraw()
 
     def step(num_steps, loss):
-        if time.monotonic() - state["last_draw"] >= every_seconds:
-            redraw()
+        pass
 
     show.step = step
     return show
@@ -384,14 +392,22 @@ def make_loss_recorder(losses):
 
 
 def _loss_and_accuracy(policy, observations, actions, batch_size=2048):
-    """Mean cross-entropy and accuracy, in eval mode and without gradients."""
+    """Mean cross-entropy and accuracy, in eval mode and without gradients.
+
+    Every batch moves to the device of ``policy``, so that the evaluation runs
+    on the device of the training (the GPU, if the training uses one).
+    """
     policy.eval()
+    device = next(policy.parameters()).device
     targets = torch.as_tensor(actions).long()
     total_loss, num_correct = 0.0, 0
     with torch.no_grad():
         for start in range(0, len(targets), batch_size):
-            logits = policy(observations[start:start + batch_size])
-            batch_targets = targets[start:start + batch_size]
+            batch = observations[start:start + batch_size]
+            if batch.dtype == torch.float64 and device.type == "mps":
+                batch = batch.float()  # the Apple GPU has no float64
+            logits = policy(batch.to(device))
+            batch_targets = targets[start:start + batch_size].to(device)
             total_loss += torch.nn.functional.cross_entropy(
                 logits, batch_targets, reduction="sum").item()
             num_correct += int((logits.argmax(dim=-1) == batch_targets).sum())
@@ -475,7 +491,11 @@ def make_episode_progress_callback(iterations, episodes_per_iteration, width=20)
     bar advances with every episode through the episode attribute of the
     returned function (an episode_callback) and shows the time left, the
     mean return of the last episodes_per_iteration episodes, the
-    iteration and the loss of its step.
+    iteration and the loss of its step. While the policy trains on a batch
+    of episodes, the step attribute (a step_callback of
+    ``rl.policy_gradient.train_off_policy``) shows the epoch, the
+    mini-batch steps so far and the share of actions past the clip, so
+    that a long training on one batch is visible.
 
     Parameters
     ----------
@@ -490,14 +510,16 @@ def make_episode_progress_callback(iterations, episodes_per_iteration, width=20)
         Function of (num_iterations, mean_return, loss), one of the
         iteration_callbacks; its attribute episode, a function of
         (num_episodes, episode_return), is one of the
-        episode_callbacks. Build it right before the training: the clock
-        starts then.
+        episode_callbacks; its attribute step, a function of
+        (epoch, num_steps, clipped_share), is one of the step_callbacks.
+        Build it right before the training: the clock starts then.
 
     Examples
     --------
     >>> show_progress = make_episode_progress_callback(100, 16)
-    >>> train_policy_gradient(..., iteration_callbacks=[show_progress],
-    ...                       episode_callbacks=[show_progress.episode])
+    >>> train_off_policy(..., iteration_callbacks=[show_progress],
+    ...                  episode_callbacks=[show_progress.episode],
+    ...                  step_callbacks=[show_progress.step])
     """
     bar = ProgressBar(iterations * episodes_per_iteration, "training episodes",
                       width=width, finish_on_total=False)
@@ -513,7 +535,12 @@ def make_episode_progress_callback(iterations, episodes_per_iteration, width=20)
         del recent_returns[:-episodes_per_iteration]
         bar.update(mean_return=f"{np.mean(recent_returns):.3f}")
 
+    def step(epoch, num_steps, clipped_share):
+        # No episode is played during the training: the bar only redraws its metrics.
+        bar.update(advance=0, epoch=f"{epoch}", steps=f"{num_steps}", past_clip=f"{clipped_share:.0%}")
+
     show_progress.episode = episode
+    show_progress.step = step
     return show_progress
 
 
@@ -559,3 +586,136 @@ def make_live_return_plot_callback(history, iterations, every_seconds=5.0):
             state["handle"].update(state["figure"])
         state["last_draw"] = time.monotonic()
     return show
+
+
+def make_crafter_batch_plot_callback(eval_seeds, seed):
+    """Plot Crafter evaluation after each rollout batch.
+
+    - Evaluate on ``eval_seeds`` with a fresh Crafter task.
+    - Keep one line for mean return and one for mean goals reached.
+    - Update the same notebook figure after every call.
+
+    Parameters
+    ----------
+    eval_seeds : sequence of int
+        Fixed world seeds for every evaluation.
+    seed : int
+        Seed passed to the evaluation policy sampler.
+
+    Returns
+    -------
+    callable
+        Function of ``(policy, batch_number, epochs)`` for
+        ``train_proximal_policy_gradient(training_batch_callback=...)``.
+    """
+    figure, (return_ax, goal_ax) = plt.subplots(1, 2, figsize=(11, 4))
+    return_line, = return_ax.plot([], [], marker='.')
+    goal_line, = goal_ax.plot([], [], marker='.')
+    return_ax.set(xlabel='Rollout batch', ylabel='Mean episode return')
+    goal_ax.set(xlabel='Rollout batch', ylabel='Mean goals reached')
+    for ax in (return_ax, goal_ax):
+        ax.grid(alpha=0.3)
+    returns, goals = [], []
+    state = {'handle': None}
+
+    def plot_batch_results(current_policy, batch_number, epochs):
+        from IPython.display import display
+
+        result = tasks.evaluate(tasks.CrafterTask(), current_policy,
+                                eval_seeds, seed=seed, show_progress=False)
+        returns.append(result['mean_return'])
+        goals.append(result['mean_goals'])
+        batch_numbers = np.arange(1, len(returns) + 1)
+        return_line.set_data(batch_numbers, returns)
+        goal_line.set_data(batch_numbers, goals)
+        for ax in (return_ax, goal_ax):
+            ax.relim()
+            ax.autoscale_view()
+        figure.suptitle(f'Batch {batch_number}, {epochs} training epochs')
+        figure.tight_layout()
+        if state['handle'] is None:
+            state['handle'] = display(figure, display_id=True)
+            plt.close(figure)
+        else:
+            state['handle'].update(figure)
+
+    return plot_batch_results
+
+
+class ProximalTrainingReporter:
+    """Keep PPO progress and history outside the policy-training exercise."""
+
+    def __init__(self, task, iterations, rollouts_per_iteration, epochs,
+                 opponents, show_progress, rollout_callback=None,
+                 training_callback=None):
+        self.history = {name: [] for name in
+                        ('mean_return', 'deviation', 'epochs', 'loss', 'gradient_steps')}
+        self.epochs = epochs
+        self.total_rollouts = iterations * rollouts_per_iteration
+        self.is_go = isinstance(task, tasks.GoTask)
+        self.rollout_callback = rollout_callback
+        self.training_callback = training_callback
+        self.opponent_metrics = {
+            f"{tasks._opponent_label(opponent).replace(' ', '_')}_win_rate": '-'
+            for opponent in opponents if self.is_go
+        }
+        self.bar = ProgressBar(self.total_rollouts, 'rollouts',
+                               enabled=show_progress, finish_on_total=False,
+                               notebook_display=True, multiline=True)
+        self.bar.set_metrics(batch='-', reuse='-', clipped='-',
+                             results_for='-', rollouts_left=self.total_rollouts)
+        self.bar.set_metrics(**({'win_rate_vs_pool': '-'} if self.is_go
+                                else {'mean_return': '-'}))
+        self.bar.set_metrics(**self.opponent_metrics)
+
+    def start_batch(self, batch_number, iterations):
+        self.batch_wins = 0
+        self.batch_games = 0
+        self.batch_return = 0.0
+        self.opponent_results = {}
+        self.bar.set_metrics(batch=f'{batch_number}/{iterations}',
+                             reuse=f'0/{self.epochs}', **self.opponent_metrics)
+
+    def record_rollout(self, num_rollouts, rollout):
+        episode_return = float(rollout['rewards'].sum())
+        self.batch_games += 1
+        self.batch_return += episode_return
+        if not self.is_go:
+            self.bar.update(mean_return=f'{self.batch_return / self.batch_games:.2f} '
+                                        f'({self.batch_games} episodes)',
+                            rollouts_left=self.total_rollouts - num_rollouts)
+            return
+        self.batch_wins += episode_return > 0
+        opponent = rollout.get('opponent', 'random')
+        result = self.opponent_results.setdefault(opponent, [0, 0])
+        result[0] += episode_return > 0
+        result[1] += 1
+        key = f"{opponent.replace(' ', '_')}_win_rate"
+        self.bar.update(
+            win_rate_vs_pool=f'{self.batch_wins / self.batch_games:.0%} '
+                             f'({self.batch_games} games)',
+            rollouts_left=self.total_rollouts - num_rollouts,
+            **{key: f'{result[0] / result[1]:.0%} ({result[1]} games)'})
+
+    def after_rollouts(self, rollouts, batch_number):
+        if self.rollout_callback is not None and rollouts:
+            self.rollout_callback(rollouts, batch_number)
+
+    def finish_batch(self, policy, rollouts, fit, loader, batch_number, iterations):
+        losses = [] if fit is None else fit['train_loss']['proximal']
+        clipped = [] if fit is None else fit['valid_metrics']['clipped_share']
+        self.history['mean_return'].append(
+            tasks.mean_return(rollouts) if rollouts else 0.0)
+        self.history['deviation'].append(clipped[-1] if clipped else 1.0)
+        self.history['epochs'].append(len(losses))
+        self.history['loss'].append(losses[-1] if losses else 0.0)
+        self.history['gradient_steps'].append(
+            len(losses) * len(loader) if loader is not None else 0)
+        self.bar.update(advance=0, reuse=f'{len(losses)}/{self.epochs}',
+                        clipped=f'{self.history["deviation"][-1]:.0%}',
+                        results_for=f'{batch_number}/{iterations}')
+        if self.training_callback is not None and rollouts:
+            self.training_callback(policy, batch_number, len(losses))
+
+    def close(self):
+        self.bar.close()

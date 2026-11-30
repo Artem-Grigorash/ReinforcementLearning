@@ -8,6 +8,8 @@ import contextlib
 import importlib
 import io
 import sys
+import types
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -68,6 +70,31 @@ def test_bar_threads(progress):
     print("ProgressBar: 400 updates from 8 threads")
 
 
+def test_notebook_bar_updates_one_display(progress):
+    calls = []
+    ipython = types.ModuleType('IPython')
+    ipython.get_ipython = lambda: types.SimpleNamespace(kernel=object())
+    display_module = types.ModuleType('IPython.display')
+    display_module.HTML = lambda markup: markup
+    display_module.display = lambda content, display_id: calls.append(
+        ('display', display_id, content))
+    display_module.update_display = lambda content, display_id: calls.append(
+        ('update', display_id, content))
+
+    with patch.dict(sys.modules, {'IPython': ipython,
+                                  'IPython.display': display_module}):
+        bar = progress.ProgressBar(2, 'rollouts', redraw_seconds=0,
+                                   finish_on_total=False, notebook_display=True)
+        bar.update(win_rate_vs_random='100%')
+        bar.update(win_rate_vs_random='50%')
+        bar.close()
+
+    assert [kind for kind, _, _ in calls] == ['display', 'update', 'update']
+    assert len({display_id for _, display_id, _ in calls}) == 1
+    assert 'win rate vs random 50%' in calls[-1][2]
+    assert 'done' in calls[-1][2]
+
+
 def test_training_callback(code):
     callbacks, trainer = code.rl.callbacks, code.rl.trainer
     torch.manual_seed(0)
@@ -94,6 +121,14 @@ def test_training_callback(code):
     print("training progress: steps, loss, epoch, history metrics")
 
 
+def test_episode_progress_shows_the_training_steps(code):
+    """While a batch of episodes trains, the bar shows the epoch, the steps and the share past the clip."""
+    show = code.rl.callbacks.make_episode_progress_callback(iterations=2, episodes_per_iteration=2)
+    _, text = captured(lambda: show.step(3, 17, 0.12))
+    assert "epoch 3" in text and "steps 17" in text and "past clip 12%" in text, text
+    print("episode progress: epoch, steps and share past the clip during training")
+
+
 def test_live_plot(code):
     """Outside a notebook the live plot does nothing; the drawing works with
     the numbers of a training that has just started."""
@@ -113,40 +148,43 @@ def test_live_plot(code):
     utils.draw_training(*axes, step_losses * 3, history, steps_per_epoch=4)
     assert len(axes[0].lines) == 4 and len(axes[1].lines) == 2
     plt.close(figure)
-    print("live plot: silent outside a notebook, draws partial trainings")
 
+    # In a notebook the figure is redrawn after every epoch only, never during the steps.
+    import IPython.display
 
-def test_episode_progress_keeps_results(code):
-    pg_tasks, policy_gradient = code.pg_tasks, code.policy_gradient
-    task = pg_tasks.TASKS["CartPole"]()
-    encoded = task.encode([task.reset(0)])
+    class Handle:
+        def update(self, figure):
+            pass
 
-    def train(task_to_use):
-        torch.manual_seed(0)
-        policy = torch.nn.Sequential(torch.nn.Flatten(),
-                                     torch.nn.Linear(int(np.prod(encoded.shape[1:])), 2))
-        value = pg_tasks.build_value_network(task)
-        return policy_gradient.train_policy_gradient(
-            policy, value, task_to_use, iterations=2, episodes_per_iteration=3,
-            gamma=0.99, learning_rate=1e-2, seed=0)
-
-    plain = train(task)
-    watched, text = captured(train, pg_tasks.EpisodeProgress(task, total_episodes=6, window=3))
-    assert watched == plain, "the wrapper changed the training"
-    assert "6/6" in text.split("\r")[-1] and "mean return" in text
-    print("EpisodeProgress: same training history, bar shown")
+    draws = []
+    saved = callbacks._in_notebook, utils.draw_training, IPython.display.display
+    callbacks._in_notebook = lambda: True
+    utils.draw_training = lambda *args, **kwargs: draws.append(1)
+    IPython.display.display = lambda *args, **kwargs: Handle()
+    try:
+        live = callbacks.make_live_plot_callback(step_losses, history, steps_per_epoch=4)
+        for step in range(1, 101):
+            live.step(step, 1.0)
+        assert draws == [], "the live plot was redrawn during the steps"
+        live(1)
+        live(2)
+        assert len(draws) == 2, "the live plot was not redrawn after every epoch"
+    finally:
+        callbacks._in_notebook, utils.draw_training, IPython.display.display = saved
+    print("live plot: silent outside a notebook, draws partial trainings, redraws after epochs only")
 
 
 if __name__ == "__main__":
     go_env = load_go_env()
     code = sys.modules["rl_code"]
     progress = importlib.import_module("rl_code.progress")
-    for name in ("rl.callbacks", "rl.trainer", "rl.utils", "pg_tasks", "policy_gradient"):
+    for name in ("rl.callbacks", "rl.trainer", "rl.utils"):
         importlib.import_module(f"rl_code.{name}")
     test_format_duration(progress)
     test_bar_counts_and_ends(progress)
     test_bar_threads(progress)
+    test_notebook_bar_updates_one_display(progress)
     test_training_callback(code)
+    test_episode_progress_shows_the_training_steps(code)
     test_live_plot(code)
-    test_episode_progress_keeps_results(code)
     print("ALL OK")

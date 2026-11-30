@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 
 from ... import rl
@@ -12,12 +13,13 @@ def encode_observation(maps, features):
     maps : numpy.ndarray
         Shape ``(N, 4, 9, 9)``: terrain, objects, object health and object timer.
     features : numpy.ndarray
-        Shape ``(N, NUM_FEATURES)``: inventory, vital signs, sleeping, daylight.
+        Shape ``(N, NUM_FEATURES)``: inventory, vital signs, sleeping, daylight
+        and the logs of the progress of the episode (``FEATURE_NAMES``).
 
     Returns
     -------
     torch.Tensor
-        ``float32`` tensor of shape ``(N, 47, 9, 9)``: one-hot terrain, one-hot
+        ``float32`` tensor of shape ``(N, NUM_CHANNELS, 9, 9)``: one-hot terrain, one-hot
         objects, health (scaled to 0..1), timer, and every feature (scaled to
         0..1) copied into all 81 cells, so that the convolutions see it everywhere.
     """
@@ -61,6 +63,7 @@ def choose_action(policy, map_view, feature_vector, T=0):
     int
         Index of the chosen action.
     """
-    ## YOUR CODE HERE
-    action = 0
-    return action
+    tensor = encode_observation(np.expand_dims(map_view, 0), np.expand_dims(feature_vector, 0))
+    with torch.no_grad():
+        logits = policy(tensor)[0]
+    return rl.utils.sample_action(logits, T=T)

@@ -51,6 +51,23 @@ KO = 3  # empty, but the player to move may not play here (ko)
 NUM_BOARD_CLASSES = 4
 
 
+class GoBoard(np.ndarray):
+    """A board with the agent's signed komi and capture difference attached."""
+
+    def __array_finalize__(self, source):
+        self.komi = getattr(source, "komi", 0.0)
+        self.capture_difference = getattr(source, "capture_difference", 0)
+
+
+def _agent_observation(board, agent_is_black, captured_by_agent=0,
+                       captured_by_opponent=0):
+    """Return a board with features from the agent's point of view."""
+    observation = np.asarray(board).copy().view(GoBoard)
+    observation.komi = -KOMI if agent_is_black else KOMI
+    observation.capture_difference = captured_by_agent - captured_by_opponent
+    return observation
+
+
 def _neighbor_table():
     table = []
     for point in range(NUM_POINTS):
@@ -333,14 +350,18 @@ def opponent_action(board, random):
 
 
 class GoEnv:
-    """One game against the opponent.
+    """One game against the built-in bot or a supplied opponent.
 
     ``reset(seed=...)`` decides the colors (the agent is black on even seeds,
-    white on odd seeds) and the random moves of the opponent.
+    white on odd seeds). An opponent callable receives its own board view,
+    including signed komi and capture difference, and returns an action.
+    Stateful opponents may also implement ``reset(seed)`` and
+    ``observe_agent_move(action)`` to keep their game board synchronized.
     """
 
-    def __init__(self):
+    def __init__(self, opponent=None):
         self.board = None
+        self._opponent = opponent
         self.agent_is_black = True
         self._random = None
         self._passes = 0
@@ -357,19 +378,25 @@ class GoEnv:
         self._moves = 0
         self.captured_by_agent = 0
         self.captured_by_opponent = 0
+        if self._opponent is not None and hasattr(self._opponent, 'reset'):
+            self._opponent.reset(seed)
         if not self.agent_is_black:
             self._opponent_move()
-        return self.board.copy()
+        return _agent_observation(self.board, self.agent_is_black,
+                                  self.captured_by_agent, self.captured_by_opponent)
 
     def step(self, action):
         """Play ``action`` (an illegal one counts as a pass).
 
         Returns ``(board, done)``; the board is from the agent's point of view.
         """
-        self._apply(action, by_agent=True)
+        played_action = self._apply(action, by_agent=True)
+        if self._opponent is not None and hasattr(self._opponent, 'observe_agent_move'):
+            self._opponent.observe_agent_move(played_action)
         if not self._finished():
             self._opponent_move()
-        return self.board.copy(), self._finished()
+        return _agent_observation(self.board, self.agent_is_black,
+                                  self.captured_by_agent, self.captured_by_opponent), self._finished()
 
     def agent_margin(self):
         """Area of the agent minus area of the opponent, komi included."""
@@ -410,9 +437,17 @@ class GoEnv:
             self.captured_by_opponent += captured
         self._passes = self._passes + 1 if action == PASS else 0
         self._moves += 1
+        return action
 
     def _opponent_move(self):
-        self._apply(opponent_action(self.board, self._random), by_agent=False)
+        if self._opponent is None:
+            action = opponent_action(self.board, self._random)
+        else:
+            observation = _agent_observation(
+                self.board, not self.agent_is_black,
+                self.captured_by_opponent, self.captured_by_agent)
+            action = self._opponent(observation)
+        self._apply(action, by_agent=False)
 
 
 def render_board(board, black_to_move, cell_size=24):
@@ -490,29 +525,33 @@ def win_rate(choose_action, seeds, show_progress=True):
 
 
 @single_thread()  # one action at a time: see torch_threads.single_thread
-def record_games_against_bot(choose_action, num_games=5, seed=0):
+def record_games_against_bot(choose_action, num_games=5, seed=0, candidates=None):
     """Recorded games of the agent against the bot of ``GoEnv``, for ``show_rollouts``.
 
     Game ``i`` is ``run_game`` with the seed ``seed + i``: the agent is black
-    when that seed is even.
+    when that seed is even. With ``candidates``, that many games are played
+    and the ``num_games`` with the largest score margin of the agent are
+    returned, the best first.
 
     Returns
     -------
     list of tuple
-        ``(title, frames)``, one per game; the frames show the board after
-        every move pair.
+        ``(title, frames)``, one per game; the title holds the result and the
+        margin (``'bot, agent black: won by 12.5'``), the frames show the
+        board after every move pair.
 
     Examples
     --------
     >>> show_rollouts(record_games_against_bot(agent, num_games=5), num_columns=5)
     """
     env = GoEnv()
-    recordings = []
-    for game_seed in range(seed, seed + num_games):
-        agent_won, frames = run_game(env, choose_action, game_seed, record_frames=True)
+    games = []
+    for game_seed in range(seed, seed + (candidates or num_games)):
+        _, frames = run_game(env, choose_action, game_seed, record_frames=True)
         color = "black" if env.agent_is_black else "white"
-        recordings.append((f"bot, agent {color}: {'won' if agent_won else 'lost'}", frames))
-    return recordings
+        margin = env.agent_margin()
+        games.append((margin, f"bot, agent {color}: {_result_text(margin)}", frames))
+    return _best_games(games, num_games, candidates)
 
 
 def play_match(choose_black, choose_white, seed):
@@ -527,15 +566,26 @@ def play_match(choose_black, choose_white, seed):
     players = (choose_black, choose_white)
     board = np.zeros((BOARD_SIZE, BOARD_SIZE), dtype=np.uint8)
     moves, passes = 0, 0
+    captured_by_black, captured_by_white = 0, 0
     while passes < 2 and moves < MAX_MOVES:
         if moves < OPENING_MOVES:
             legal = np.flatnonzero(legal_mask(board)[:PASS])
             action = int(random.choice(legal)) if len(legal) else PASS
         else:
-            action = int(players[moves % 2](board))
+            black_to_move = moves % 2 == 0
+            observation = _agent_observation(
+                board, black_to_move,
+                captured_by_black if black_to_move else captured_by_white,
+                captured_by_white if black_to_move else captured_by_black,
+            )
+            action = int(players[moves % 2](observation))
         result = play_move(board, action)
         if result is None:
             action, result = PASS, play_move(board, PASS)
+        if moves % 2 == 0:
+            captured_by_black += result[1]
+        else:
+            captured_by_white += result[1]
         board = result[0]
         passes = passes + 1 if action == PASS else 0
         moves += 1
@@ -643,6 +693,23 @@ def play_against_pachi(
     return _play_against_pachi(choose_action, playouts, agent_is_black, seed, False)[0]
 
 
+def _result_text(margin):
+    """``'won by 12.5'``, ``'lost by 3.5'`` or ``'won (resigned)'`` for an agent's margin."""
+    if margin == float("inf"):
+        return "won (resigned)"
+    return f"{'won' if margin > 0 else 'lost'} by {abs(margin):.1f}"
+
+
+def _best_games(games, num_games, candidates):
+    """The ``num_games`` of ``(margin, title, frames)`` with the largest margin, best first.
+
+    Without ``candidates`` all games are returned in their order.
+    """
+    if candidates is not None:
+        games = sorted(games, key=lambda game: -game[0])[:num_games]
+    return [(title, frames) for _, title, frames in games]
+
+
 @single_thread()  # one action at a time: see torch_threads.single_thread
 def pachi_win_rate(
     choose_action: Callable[[np.ndarray], int],
@@ -704,11 +771,16 @@ def record_against_pachi(
         ``(agent_won, frames)``: whether the agent wins, and an RGB picture
         of the board at the start and after every move (``render_board``).
     """
-    return _play_against_pachi(choose_action, playouts, agent_is_black, seed, True)
+    agent_won, _, frames = _play_against_pachi(choose_action, playouts, agent_is_black, seed, True)
+    return agent_won, frames
 
 
 def _play_against_pachi(choose_action, playouts, agent_is_black, seed, record_frames):
-    """The game of ``play_against_pachi``; returns ``(agent_won, frames)``."""
+    """The game of ``play_against_pachi``; returns ``(agent_won, agent_margin, frames)``.
+
+    ``agent_margin`` is the area of the agent minus Pachi's, komi included;
+    ``inf`` when Pachi resigned.
+    """
     player = pachi.PachiPlayer(
         size=BOARD_SIZE, komi=KOMI, playouts=playouts, seed=seed
     )
@@ -716,6 +788,7 @@ def _play_against_pachi(choose_action, playouts, agent_is_black, seed, record_fr
     board = np.zeros((BOARD_SIZE, BOARD_SIZE), dtype=np.uint8)
     frames = [render_board(board, black_to_move=True)] if record_frames else []
     moves, passes = 0, 0
+    captured_by_agent, captured_by_opponent = 0, 0
     while passes < 2 and moves < MAX_MOVES:
         agent_moves = (moves % 2 == 0) == agent_is_black
         if moves < OPENING_MOVES:
@@ -723,25 +796,32 @@ def _play_against_pachi(choose_action, playouts, agent_is_black, seed, record_fr
             action = int(random.choice(legal)) if len(legal) else PASS
             player.play(pachi.PASS if action == PASS else action)
         elif agent_moves:
-            action = int(choose_action(board))
+            action = int(choose_action(_agent_observation(
+                board, agent_is_black, captured_by_agent, captured_by_opponent
+            )))
             if play_move(board, action) is None:
                 action = PASS
             player.play(pachi.PASS if action == PASS else action)
         else:
             point = player.genmove()
             if point == pachi.RESIGN:
-                return True, frames
+                return True, float("inf"), frames
             action = PASS if point == pachi.PASS else point
             if play_move(board, action) is None:
                 raise RuntimeError(f"Pachi played an illegal move {point}.")
-        board = play_move(board, action)[0]
+        board, captured = play_move(board, action)
+        if agent_moves:
+            captured_by_agent += captured
+        else:
+            captured_by_opponent += captured
         passes = passes + 1 if action == PASS else 0
         moves += 1
         if record_frames:
             frames.append(render_board(board, black_to_move=moves % 2 == 0))
 
-    black_wins = player.black_margin() > 0
-    return black_wins == agent_is_black, frames
+    black_margin = float(player.black_margin())
+    agent_margin = black_margin if agent_is_black else -black_margin
+    return agent_margin > 0, agent_margin, frames
 
 
 @single_thread()  # one action at a time: see torch_threads.single_thread
@@ -752,37 +832,48 @@ def record_games_against_pachi(
     seed: int = 0,
     max_workers: int | None = None,
     show_progress: bool = True,
+    candidates: int | None = None,
 ) -> list:
     """Recorded games of the agent against Pachi, for ``show_rollouts``.
 
     For every number of ``playouts`` the agent plays ``num_games`` games, as
     in ``estimate_rank``: game ``i`` uses ``seed + i``, the agent is black in
-    the even games. The games run in parallel threads.
+    the even games. The games run in parallel threads. With ``candidates``,
+    ``candidates`` games are played for every number of ``playouts`` and the
+    ``num_games`` with the largest score margin of the agent are kept, the
+    best first.
 
     Returns
     -------
     list of tuple
-        ``(title, frames)``, ordered by ``playouts`` and then by game, so that
+        ``(title, frames)``, ordered by ``playouts`` and then by game (or by
+        margin, with ``candidates``), so that
         ``show_rollouts(..., num_columns=num_games)`` shows one row per
-        strength of Pachi.
+        strength of Pachi. The title holds the result and the margin
+        (``'Pachi 500, agent white: lost by 30.5'``).
 
     Examples
     --------
     >>> recordings = record_games_against_pachi(agent, num_games=5)
     >>> show_rollouts(recordings, num_columns=5)
     """
-    tasks = [(count, game) for count in playouts for game in range(num_games)]
+    played = candidates or num_games
+    tasks = [(count, game) for count in playouts for game in range(played)]
     bar = ProgressBar(len(tasks), "recorded games against Pachi", enabled=show_progress)
 
     def play(task):
         count, game = task
-        agent_won, frames = record_against_pachi(
-            choose_action, playouts=count, agent_is_black=game % 2 == 0, seed=seed + game)
+        _, margin, frames = _play_against_pachi(
+            choose_action, count, agent_is_black=game % 2 == 0, seed=seed + game, record_frames=True)
         bar.update()
         color = "black" if game % 2 == 0 else "white"
-        return f"Pachi {count}, agent {color}: {'won' if agent_won else 'lost'}", frames
+        return margin, f"Pachi {count}, agent {color}: {_result_text(margin)}", frames
 
-    return map_games(play, tasks, max_workers=max_workers)
+    games = map_games(play, tasks, max_workers=max_workers)
+    recordings = []
+    for start in range(0, len(games), played):
+        recordings += _best_games(games[start:start + played], num_games, candidates)
+    return recordings
 
 
 @single_thread()  # one action at a time: see torch_threads.single_thread

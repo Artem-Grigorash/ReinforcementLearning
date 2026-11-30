@@ -7,8 +7,10 @@ The bar is one line, redrawn in place (also in notebooks)::
 It can be updated from several threads at once (games played in parallel).
 """
 
+from html import escape
 import threading
 import time
+import uuid
 
 
 def format_duration(seconds: float) -> str:
@@ -43,6 +45,11 @@ class ProgressBar:
     finish_on_total : bool
         Whether reaching ``total`` ends the line; if not, ``close`` ends it
         (e.g. after the numbers of the last epoch are known).
+    notebook_display : bool
+        Update one notebook output by display ID instead of printing carriage
+        returns. In a terminal, use the usual text bar.
+    multiline : bool
+        Put each metric on its own line in notebook output.
 
     Examples
     --------
@@ -59,6 +66,8 @@ class ProgressBar:
         redraw_seconds: float = 0.5,
         enabled: bool = True,
         finish_on_total: bool = True,
+        notebook_display: bool = True,
+        multiline: bool = False,
     ):
         self.total = max(int(total), 1)
         self.label = label
@@ -66,6 +75,7 @@ class ProgressBar:
         self.redraw_seconds = redraw_seconds
         self.enabled = enabled
         self.finish_on_total = finish_on_total
+        self.multiline = multiline
         self.done = 0
         self.metrics = {}
         self._start = time.monotonic()
@@ -73,6 +83,21 @@ class ProgressBar:
         self._lock = threading.Lock()
         self._finished = False
         self._last_length = 0
+        self._notebook_output = False
+        self._displayed = False
+        if notebook_display and enabled:
+            try:
+                from IPython import get_ipython
+                from IPython.display import HTML, display, update_display
+            except ImportError:
+                pass
+            else:
+                if getattr(get_ipython(), "kernel", None) is not None:
+                    self._notebook_output = True
+                    self._html = HTML
+                    self._display = display
+                    self._update_display = update_display
+                    self._display_id = f"progress-{uuid.uuid4().hex}"
 
     def update(self, advance: int = 1, **metrics) -> None:
         """Count ``advance`` more units of work and show ``metrics``.
@@ -116,11 +141,21 @@ class ProgressBar:
             ends = time.strftime("%H:%M", time.localtime(time.time() + left))
             line += f", {format_duration(left)} left, ends {ends}"
         for name, value in self.metrics.items():
-            line += f"  {name.replace('_', ' ')} {value}"
+            separator = "\n" if self.multiline and self._notebook_output else "  "
+            line += f"{separator}{name.replace('_', ' ')} {value}"
         # "\r" only moves back to the start of the line: spaces cover the
         # rest of a longer previous line.
         padding = " " * max(0, self._last_length - len(line))
         self._last_length = len(line)
-        print("\r" + line + padding, end="\n" if is_last else "", flush=True)
+        if self._notebook_output:
+            content = self._html(
+                f'<pre style="margin:0;overflow-x:auto">{escape(line)}</pre>')
+            if self._displayed:
+                self._update_display(content, display_id=self._display_id)
+            else:
+                self._display(content, display_id=self._display_id)
+                self._displayed = True
+        else:
+            print("\r" + line + padding, end="\n" if is_last else "", flush=True)
         if is_last:
             self._finished = True

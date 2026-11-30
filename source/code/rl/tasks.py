@@ -11,12 +11,17 @@ of them:
   ``None`` if all of them may.
 """
 
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+
 import numpy as np
 import torch
 
 from ..networks.crafter import utils as crafter_utils
+from ..networks.go import utils as go_utils
 from ..progress import ProgressBar
-from ..simulators import crafter_env, go_env
+from ..simulators import crafter_env, go_env, pachi
 from ..torch_threads import single_thread
 from . import utils
 
@@ -27,52 +32,123 @@ class GoTask:
     The bot plays at random, but captures stones when it can and never fills
     its own eyes. The agent is black on even seeds and white on odd seeds.
 
-    Reward: ``CAPTURE_REWARD`` for every stone the agent captures, and at the
-    end of the game ``+1`` for a win and ``-1`` for a loss (area scoring with
-    komi, as in ``go_env.win_rate``).
+    Reward: zero until the game ends, then the signed area-score margin
+    (including komi) divided by ``SCORE_SCALE``. The sign tells whether the
+    agent won; the magnitude tells by how much.
     """
 
     num_actions = go_env.NUM_ACTIONS
-    CAPTURE_REWARD = 0.02
+    SCORE_SCALE = go_env.NUM_POINTS + go_env.KOMI
 
     def __init__(self):
         self._env = go_env.GoEnv()
-        self._captured = 0
 
     def reset(self, seed):
-        board = self._env.reset(seed)
-        self._captured = self._env.captured_by_agent
-        return board
+        return self._env.reset(seed)
 
     def step(self, action):
         board, done = self._env.step(action)
-        captured = self._env.captured_by_agent
-        reward = self.CAPTURE_REWARD * (captured - self._captured)
-        self._captured = captured
-        if done:
-            reward += 1.0 if self._env.agent_won() else -1.0
+        reward = self._env.agent_margin() / self.SCORE_SCALE if done else 0.0
         return board, reward, done
 
     def encode(self, observations):
-        """Boards as the integer tensor of shape ``(N, 9, 9)`` the Go networks read."""
-        return torch.as_tensor(np.stack(observations)).long()
+        """Boards and two scalar features as ``(N, 3, 9, 9)`` tensors."""
+        return go_utils.encode_observations(observations)
 
     def legal_mask(self, observation):
         return go_env.legal_mask(observation)
 
 
+class RandomGoOpponent:
+    """The existing random Go bot, which prefers captures and avoids eyes."""
+
+    def reset(self, seed):
+        self._random = np.random.default_rng(int(seed) + 2_000_000)
+
+    def __call__(self, board):
+        return go_env.opponent_action(board, self._random)
+
+
+class PachiGoOpponent:
+    """A stateful Pachi player; every learner move must reach its board."""
+
+    def __init__(self, playouts=500):
+        self.playouts = playouts
+
+    def reset(self, seed):
+        self._player = pachi.PachiPlayer(
+            size=go_env.BOARD_SIZE, komi=go_env.KOMI,
+            playouts=self.playouts, seed=int(seed), resign_threshold=0.0)
+
+    def observe_agent_move(self, action):
+        self._player.play(pachi.PASS if action == go_env.PASS else action)
+
+    def __call__(self, board):
+        action = self._player.genmove()
+        if action == pachi.RESIGN:
+            raise RuntimeError('Pachi resigned despite resign_threshold=0')
+        return go_env.PASS if action == pachi.PASS else action
+
+
+def _opponent_label(opponent):
+    if opponent is None:
+        return 'self'
+    if isinstance(opponent, RandomGoOpponent):
+        return 'random'
+    if isinstance(opponent, PachiGoOpponent):
+        return f'pachi {opponent.playouts}'
+    return type(opponent).__name__
+
+
+class SelfPlayGoTask(GoTask):
+    """Play Go against a frozen learner copy or a selected opponent.
+
+    ``set_opponent`` copies the learner when self-play is requested.
+    ``use_opponent`` selects one opponent for a complete game. Only learner
+    actions enter the PPO dataset.
+    """
+
+    def __init__(self):
+        self._opponent_policy = None
+        self._active_policy = None
+        self._opponent_generator = None
+        self._env = go_env.GoEnv(opponent=self._opponent_action)
+
+    def set_opponent(self, policy):
+        """Freeze the current CPU policy for the next rollout batch."""
+        self._opponent_policy = copy.deepcopy(policy).cpu().eval()
+        self.use_opponent()
+
+    def use_opponent(self, opponent=None):
+        """Select the learner snapshot, a frozen policy, or another Go player."""
+        self._active_policy = self._opponent_policy if opponent is None else opponent
+        callback = (self._opponent_action if isinstance(self._active_policy, torch.nn.Module)
+                    else self._active_policy)
+        self._env = go_env.GoEnv(opponent=callback)
+
+    def reset(self, seed):
+        if self._active_policy is None:
+            raise RuntimeError('select an opponent before sampling Go games')
+        self._opponent_generator = torch.Generator().manual_seed(int(seed) + 1_000_000)
+        return super().reset(seed)
+
+    def _opponent_action(self, observation):
+        with torch.no_grad():
+            logits = self._active_policy(self.encode([observation]))
+            logits = utils.mask_logits(logits, self.legal_mask(observation)[None])[0]
+            probabilities = torch.softmax(logits, dim=-1)
+            return int(torch.multinomial(
+                probabilities, 1, generator=self._opponent_generator))
+
+
 class CrafterTask:
-    """Crafter, the world of ``crafter_env`` (at most 150 steps).
+    """Crafter, the world of ``crafter_env`` (until death or 10,000 steps).
 
-    Reward: 1 for every goal of ``crafter_env.GOALS`` (collect wood, place a
-    table, make a wood pickaxe, collect stone) that the agent reaches for the
-    first time in the episode, 0 otherwise. Random play reaches about 0.9
-    goals per episode, nearly always only the wood.
-
-    The health of the agent, the reward of ``crafter_env.evaluate_policy``,
-    is not rewarded here: random play already survives most episodes of 150
-    steps, so the health hardly tells good actions from bad ones, and it hides
-    the reward of the goals.
+    Reward of a step: the increase of ``crafter_env.log_return``, the sum of
+    ``log(1 + T)`` over everything the agent has accumulated (vitals and items
+    held, summed over the steps; all achievements counted); the same reward as
+    ``crafter_env.evaluate_policy``.
+    ``reached_goals`` still reports the goals of ``crafter_env.GOALS``.
     """
 
     num_actions = crafter_env.NUM_ACTIONS
@@ -88,17 +164,15 @@ class CrafterTask:
 
     def step(self, action):
         maps, features, done = self._env.step(action)
-        goals = self._env.reached_goals()
-        reward = float(goals - self._goals)
-        self._goals = goals
-        return (maps, features), reward, done
+        self._goals = self._env.reached_goals()
+        return (maps, features), self._env.step_rewards()[-1], done
 
     def reached_goals(self):
         """Goals of ``crafter_env.GOALS`` reached in the current episode."""
         return self._env.reached_goals()
 
     def encode(self, observations):
-        """Observations as the ``(N, 47, 9, 9)`` images the Crafter networks read."""
+        """Observations as the ``(N, NUM_CHANNELS, 9, 9)`` images the Crafter networks read."""
         maps = np.stack([observation[0] for observation in observations])
         features = np.stack([observation[1] for observation in observations])
         return crafter_utils.encode_observation(maps, features)
@@ -107,14 +181,14 @@ class CrafterTask:
         return None
 
 
-def sample_episode(task, policy, seed, generator):
+def sample_rollout(task, policy, seed, generator, *, prepared=False):
     """Play one episode, sampling every action from the policy.
 
     The policy is put in evaluation mode. Illegal actions are never sampled.
 
     Parameters
     ----------
-    task : GoTask or CrafterTask
+    task : GoTask, SelfPlayGoTask or CrafterTask
         The environment.
     policy : torch.nn.Module
         Maps encoded observations to the logits of all actions.
@@ -122,20 +196,26 @@ def sample_episode(task, policy, seed, generator):
         Seed of the episode (the world, the colors, the bot).
     generator : torch.Generator
         Source of the random choices of the actions.
+    prepared : bool
+        The caller has already put the shared policy in evaluation mode and
+        limited PyTorch to one CPU thread. Used by parallel rollout workers.
 
     Returns
     -------
     dict
         One entry per step: ``"observations"`` (list), ``"actions"`` (int64
-        array), ``"rewards"`` (float64 array) and ``"legal_masks"`` (boolean
-        array of shape ``(T, num_actions)``, or ``None`` if every action is
-        always legal).
+        array), ``"log_probabilities"`` (float64 array: ``log pi(a_t | s_t)``
+        of every played action, under the policy that played it, illegal
+        actions masked), ``"rewards"`` (float64 array) and ``"legal_masks"``
+        (boolean array of shape ``(T, num_actions)``, or ``None`` if every
+        action is always legal).
     """
-    policy.eval()
+    if not prepared:
+        policy.eval()
     observation = task.reset(seed)
-    observations, actions, rewards, masks = [], [], [], []
+    observations, actions, log_probabilities, rewards, masks = [], [], [], [], []
     done = False
-    with torch.no_grad(), single_thread():
+    with torch.no_grad(), (nullcontext() if prepared else single_thread()):
         while not done:
             logits = policy(task.encode([observation]))[0]
             mask = task.legal_mask(observation)
@@ -147,19 +227,22 @@ def sample_episode(task, policy, seed, generator):
             next_observation, reward, done = task.step(action)
             observations.append(observation)
             actions.append(action)
+            log_probabilities.append(float(torch.log_softmax(logits, dim=-1)[action]))
             rewards.append(reward)
             observation = next_observation
     return {
         "observations": observations,
         "actions": np.array(actions, dtype=np.int64),
+        "log_probabilities": np.array(log_probabilities, dtype=np.float64),
         "rewards": np.array(rewards, dtype=np.float64),
         "legal_masks": np.stack(masks) if masks else None,
     }
 
 
-def sample_episodes(task, policy, iteration, episodes_per_iteration, generator,
-                    episode_callbacks=()):
-    """Play the episodes of one training iteration with ``sample_episode``.
+def sample_rollouts(task, policy, iteration, episodes_per_iteration, generator,
+                    episode_callbacks=(), opponents=(), max_workers=1,
+                    rollout_callbacks=()):
+    """Play the episodes of one training iteration with ``sample_rollout``.
 
     Episode ``k`` of iteration ``iteration`` (counted from 0) is played in
     the world of the seed ``iteration * episodes_per_iteration + k``, so that
@@ -168,7 +251,7 @@ def sample_episodes(task, policy, iteration, episodes_per_iteration, generator,
     Parameters
     ----------
     task, policy, generator
-        As in ``sample_episode``.
+        As in ``sample_rollout``.
     iteration : int
         Number of the iteration, from 0.
     episodes_per_iteration : int
@@ -177,23 +260,99 @@ def sample_episodes(task, policy, iteration, episodes_per_iteration, generator,
         Called in order as ``callback(num_episodes, episode_return)`` after
         every episode: the episodes played in the training so far (counted
         over all iterations) and the total reward of the episode.
+    opponents : sequence, optional
+        For ``SelfPlayGoTask``, policy networks or Go opponent objects. Policy
+        networks are copied once per batch before any games are sampled.
+        Each game picks equally among the listed opponents. Empty preserves
+        self-play for callers that request no opponents. Other tasks require
+        an empty sequence.
+    max_workers : int
+        Number of concurrent games. The default keeps the original sequential
+        random sequence. Parallel games require a Go task; each gets its own
+        environment and action generator. Results and callbacks stay ordered.
+    rollout_callbacks : sequence of callable
+        Called as ``callback(num_episodes, rollout)`` after each game. Go
+        rollouts include the selected ``opponent`` label.
 
     Returns
     -------
     list of dict
-        The episodes, see ``sample_episode``.
+        The rollouts, see ``sample_rollout``.
     """
-    episodes = []
+    opponents = () if opponents is None else tuple(opponents)
+    if opponents and not isinstance(task, SelfPlayGoTask):
+        raise ValueError('opponents require SelfPlayGoTask')
+    if isinstance(task, SelfPlayGoTask):
+        if not opponents or any(opponent is None for opponent in opponents):
+            task.set_opponent(policy)
+        opponents = tuple(
+            copy.deepcopy(opponent).cpu().eval()
+            if isinstance(opponent, torch.nn.Module) else opponent
+            for opponent in opponents)
+    if max_workers < 1:
+        raise ValueError('max_workers must be positive')
+    if max_workers > 1:
+        if not isinstance(task, GoTask):
+            raise ValueError('parallel rollouts require a Go task')
+        policy.eval()
+        choices = (torch.randint(len(opponents), (episodes_per_iteration,),
+                                 generator=generator).tolist() if opponents
+                   else [-1] * episodes_per_iteration)
+        action_seeds = torch.randint(
+            2**31, (episodes_per_iteration,), generator=generator).tolist()
+
+        def play_one(episode):
+            local_task = copy.copy(task)
+            label = 'random'
+            if isinstance(task, SelfPlayGoTask):
+                choice = choices[episode]
+                opponent = None if choice < 0 else opponents[choice]
+                label = _opponent_label(opponent)
+                if opponent is not None and not isinstance(opponent, torch.nn.Module):
+                    opponent = copy.copy(opponent)
+                local_task.use_opponent(opponent)
+            else:
+                local_task._env = go_env.GoEnv()
+            number = iteration * episodes_per_iteration + episode
+            local_generator = torch.Generator().manual_seed(action_seeds[episode])
+            rollout = sample_rollout(local_task, policy, seed=number,
+                                     generator=local_generator, prepared=True)
+            rollout['opponent'] = label
+            return rollout
+
+        rollouts = []
+        with single_thread(), ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for episode, rollout in enumerate(pool.map(play_one, range(episodes_per_iteration))):
+                rollouts.append(rollout)
+                number = iteration * episodes_per_iteration + episode + 1
+                for callback in episode_callbacks:
+                    callback(number, float(rollout['rewards'].sum()))
+                for callback in rollout_callbacks:
+                    callback(number, rollout)
+        return rollouts
+    rollouts = []
     for episode in range(episodes_per_iteration):
         number = iteration * episodes_per_iteration + episode
-        episodes.append(sample_episode(task, policy, seed=number, generator=generator))
+        opponent = None
+        if isinstance(task, SelfPlayGoTask):
+            choice = int(torch.randint(
+                len(opponents), (1,), generator=generator)) if opponents else -1
+            opponent = None if choice < 0 else opponents[choice]
+            task.use_opponent(opponent)
+        rollout = sample_rollout(task, policy, seed=number, generator=generator)
+        if isinstance(task, GoTask):
+            rollout['opponent'] = (_opponent_label(opponent)
+                                   if isinstance(task, SelfPlayGoTask) else 'random')
+        rollouts.append(rollout)
         for callback in episode_callbacks:
-            callback(number + 1, float(episodes[-1]["rewards"].sum()))
-    return episodes
+            callback(number + 1, float(rollout["rewards"].sum()))
+        for callback in rollout_callbacks:
+            callback(number + 1, rollout)
+    return rollouts
 
 
-def stack_episodes(task, episodes):
-    """All steps of several episodes as one batch, in the order of the episodes.
+def stack_rollouts(task, rollouts):
+    """All steps of several rollouts as one batch, in rollout order.
 
     Returns
     -------
@@ -203,25 +362,31 @@ def stack_episodes(task, episodes):
         (boolean array of shape ``(N, num_actions)``, or ``None`` if every
         action is legal).
     """
-    inputs = task.encode([observation for episode in episodes
-                          for observation in episode["observations"]])
-    actions = np.concatenate([episode["actions"] for episode in episodes])
+    inputs = task.encode([observation for rollout in rollouts
+                          for observation in rollout["observations"]])
+    actions = np.concatenate([rollout["actions"] for rollout in rollouts])
     legal_masks = None
-    if episodes[0]["legal_masks"] is not None:
-        legal_masks = np.concatenate([episode["legal_masks"] for episode in episodes])
+    if rollouts[0]["legal_masks"] is not None:
+        legal_masks = np.concatenate([rollout["legal_masks"] for rollout in rollouts])
     return inputs, actions, legal_masks
 
 
-def mean_return(episodes):
-    """Mean total reward of the episodes."""
-    return float(np.mean([episode["rewards"].sum() for episode in episodes]))
+def mean_return(rollouts):
+    """Mean total reward of the rollouts."""
+    return float(np.mean([rollout["rewards"].sum() for rollout in rollouts]))
+
+
+# Keep existing lessons and external callers working with the old names.
+sample_episode = sample_rollout
+sample_episodes = sample_rollouts
+stack_episodes = stack_rollouts
 
 
 def evaluate(task, policy, seeds, seed=0, show_progress=True):
     """Test a policy: one episode per seed, the actions sampled from the policy.
 
     A policy trained from rewards is a distribution: it is tested as it
-    played during the training, with sampled actions (``sample_episode``).
+    played during the training, with sampled actions (``sample_rollout``).
 
     Parameters
     ----------
@@ -249,9 +414,9 @@ def evaluate(task, policy, seeds, seed=0, show_progress=True):
     bar = ProgressBar(len(seeds), "test episodes", enabled=show_progress)
     returns, steps, goals = [], [], []
     for episode_seed in seeds:
-        episode = sample_episode(task, policy, int(episode_seed), generator)
-        returns.append(episode["rewards"].sum())
-        steps.append(len(episode["actions"]))
+        rollout = sample_rollout(task, policy, int(episode_seed), generator)
+        returns.append(rollout["rewards"].sum())
+        steps.append(len(rollout["actions"]))
         if hasattr(task, "reached_goals"):
             goals.append(task.reached_goals())
         bar.update(mean_return=f"{np.mean(returns):.3f}")

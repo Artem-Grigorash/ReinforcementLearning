@@ -102,7 +102,7 @@ def expert_action(maps, features):
     maps : numpy.ndarray
         Shape ``(4, 9, 9)``, the map layers around the agent.
     features : numpy.ndarray
-        Shape ``(NUM_FEATURES,)``, the inventory first.
+        Shape ``(NUM_FEATURES,)``, the inventory first (see ``crafter_env.FEATURE_NAMES``).
 
     Returns
     -------

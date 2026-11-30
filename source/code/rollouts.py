@@ -12,6 +12,7 @@ def show_rollouts(
     title_fontsize=10,
     quality=60,
     save_dir=None,
+    loop=True,
 ):
     """Display episodes side by side as a JPEG video inside a notebook.
 
@@ -44,6 +45,8 @@ def show_rollouts(
     save_dir : str or pathlib.Path, optional
         If given, the JPEG pictures are also written there, as
         ``step_0000.jpg``, ``step_0001.jpg``, ...
+    loop : bool
+        Restart after the final frame. If false, stop on that frame.
 
     Returns
     -------
@@ -122,6 +125,7 @@ def show_rollouts(
 <script>
 (function () {{
   const frames = {json.dumps(encoded)};
+  const loop = {str(loop).lower()};
   const root = document.getElementById("{player_id}");
   const image = root.querySelector("img");
   const button = root.querySelector("button");
@@ -135,7 +139,11 @@ def show_rollouts(
     label.textContent = (index + 1) + " / " + frames.length;
   }}
   function play() {{
-    timer = setInterval(function () {{ show((step + 1) % frames.length); }}, {interval_ms});
+    if (step === frames.length - 1) show(0);
+    timer = setInterval(function () {{
+      if (step + 1 === frames.length && !loop) pause();
+      else show((step + 1) % frames.length);
+    }}, {interval_ms});
     button.textContent = "pause";
   }}
   function pause() {{
@@ -288,7 +296,7 @@ def reward_panel_frames(
         stride=stride,
         y_min=y_min,
         y_max=y_max,
-        label_at=lambda step: f"{curve[min(step, x_max)]:.0f}\navg reward",
+        label_at=lambda step: f"{curve[min(step, x_max)]:.0f}\navg return",
         curve_color="#FAD48B",
         size=size,
     )

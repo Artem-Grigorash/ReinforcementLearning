@@ -1,17 +1,20 @@
 """Crafter world used by the imitation learning homework.
 
-Crafter is a 2D survival game. Here the world is small (32x32) and the episode
-is short (150 steps). The agent has to unlock four achievements, in this order:
+Crafter is a 2D survival game. Here the world is small (32x32) and an episode
+ends when the agent dies or after 10,000 steps. The agent has to unlock four achievements, in this order:
 collect wood, place a table, make a wood pickaxe and collect stone.
 
 Observations are compact. ``maps`` has four ``(9, 9)`` layers of what is around
 the agent (the terrain, the creatures and plants, their health and their
 timers), and
 ``features`` is a short vector with the inventory, the vital signs of the agent,
-whether it sleeps and the time of day.
+whether it sleeps and the time of day, followed by the progress of the episode
+so far (the steps, the accumulated totals and the achievements, as logs), so
+that the reward of the next step depends only on what the agent observes.
 """
 
 import collections
+import math
 
 import crafter
 import numpy as np
@@ -26,10 +29,8 @@ from ..rollouts import (  # noqa: F401  (re-exported for the notebooks)
 from ..torch_threads import single_thread
 
 AREA = (32, 32)
-EPISODE_LENGTH = 150
-# The final videos let the agent play until it dies, but stop an agent that
-# survives for this long, so that a video always ends.
-VIDEO_EPISODE_LENGTH = 400
+EPISODE_LENGTH = 10_000
+VIDEO_EPISODE_LENGTH = EPISODE_LENGTH
 VIEW_RADIUS = 4
 VIEW_SIZE = 2 * VIEW_RADIUS + 1
 
@@ -90,7 +91,19 @@ INVENTORY_NAMES = (
     "iron_sword",
 )
 VITAL_NAMES = ("health", "food", "drink", "energy")
-FEATURE_NAMES = INVENTORY_NAMES + VITAL_NAMES + ("sleeping", "daylight")
+ACHIEVEMENT_NAMES = tuple(crafter.constants.achievements)
+# The progress of the episode follows, every entry as ``log(1 + value)``: the
+# steps done, the totals of ``log_return`` (vital signs and items summed over
+# the steps) and the count of every achievement. The reward depends on these
+# totals, so without them the same observation could give different rewards.
+PROGRESS_NAMES = (
+    ("log_steps",)
+    + tuple(f"log_total_{name}" for name in VITAL_NAMES + INVENTORY_NAMES)
+    + tuple(f"log_{name}" for name in ACHIEVEMENT_NAMES)
+)
+FEATURE_NAMES = (
+    INVENTORY_NAMES + VITAL_NAMES + ("sleeping", "daylight") + PROGRESS_NAMES
+)
 NUM_FEATURES = len(FEATURE_NAMES)
 MAX_FEATURE_VALUE = 9
 
@@ -141,11 +154,15 @@ class CrafterEnv:
     """
 
     def __init__(self, length=EPISODE_LENGTH):
+        # reset() takes one no-op step to obtain Crafter's info dictionary.
+        # Exclude that step from the agent's episode length.
         self._env = crafter.Env(
-            area=AREA, view=(9, 9), size=(64, 64), length=length
+            area=AREA, view=(9, 9), size=(64, 64), length=length + 1
         )
         self._achievements = {}
         self._rewards = []
+        self._totals = {}
+        self._return = 0.0
         self._make_chunks_deterministic()
 
     def _make_chunks_deterministic(self):
@@ -166,23 +183,30 @@ class CrafterEnv:
         self._env.reset()
         info = self._info_after_noop()
         self._rewards = []
+        self._totals = {name: 0.0 for name in VITAL_NAMES + INVENTORY_NAMES}
+        self._return = 0.0
         return self._observe(info)
 
     def step(self, action):
         """Do one action and return ``(maps, features, done)``."""
         _, _, done, info = self._env.step(_CRAFTER_ACTIONS[int(action)])
         self._achievements = dict(info["achievements"])
-        self._rewards.append(float(max(self._env._player.health, 0)))
+        for name in self._totals:
+            self._totals[name] += max(info["inventory"].get(name, 0), 0)
+        new_return = log_return(self._totals, info["achievements"])
+        self._rewards.append(new_return - self._return)
+        self._return = new_return
         maps, features = self._observe(info)
         return maps, features, done
 
     def step_rewards(self):
         """Rewards of all steps of the current episode, as a list of floats.
 
-        The reward of a step is the health of the agent after the step (9 at
-        full health, 0 when it is dead). The sum over an episode is about the
-        number of steps the agent survived times its average health, so both
-        living long and staying healthy pay.
+        The reward of a step is the increase of ``log_return``: the sum of
+        ``log(1 + T)`` over everything accumulated so far (vitals and items
+        held, summed over the steps; achievements counted). The rewards of an
+        episode add up to ``log_return`` at its end, which grows like the
+        logarithm of how long the agent lives and of what it has and does.
         """
         return list(self._rewards)
 
@@ -238,12 +262,57 @@ class CrafterEnv:
         inventory = info["inventory"]
         sleeping = MAX_FEATURE_VALUE * int(player.sleeping)
         daylight = round(MAX_FEATURE_VALUE * world.daylight)
+        progress = (
+            [len(self._rewards)]
+            + [self._totals[name] for name in VITAL_NAMES + INVENTORY_NAMES]
+            + [info["achievements"].get(name, 0) for name in ACHIEVEMENT_NAMES]
+        )
         features = np.array(
             [inventory[name] for name in INVENTORY_NAMES + VITAL_NAMES]
-            + [sleeping, daylight],
-            dtype=np.uint8,
+            + [sleeping, daylight]
+            + [math.log1p(max(value, 0)) for value in progress],
+            dtype=np.float32,
         )
         return np.stack(layers), features
+
+
+def log_return(totals, achievements):
+    """Return of an episode so far: everything accumulated, each as ``log(1 + T)``.
+
+    The sum of ``log(1 + T)`` over
+
+    - ``totals``: for the vitals ``VITAL_NAMES`` (health, food, drink,
+      energy) and every item of ``INVENTORY_NAMES``, the amount the agent
+      held summed over all steps so far;
+    - ``achievements``: every Crafter achievement counted since the start of
+      the episode (resources collected, things placed and made, zombies and
+      skeletons defeated, cows and plants eaten, wake-ups).
+
+    The reward of a step is the increase of this return
+    (``CrafterEnv.step_rewards``), about ``n / (1 + T)`` for every quantity:
+    the return grows like the logarithm of the time the agent lives and of
+    what it has, so the first units of everything are worth the most.
+
+    Parameters
+    ----------
+    totals : dict
+        Name -> amount summed over the steps so far.
+    achievements : dict
+        Crafter's ``info["achievements"]``: name -> count so far.
+
+    Returns
+    -------
+    float
+        The return, 0 or more.
+
+    Examples
+    --------
+    >>> round(log_return({"health": 9, "wood": 1}, {"collect_wood": 1}), 3)
+    3.689
+    """
+    accumulated = sum(math.log1p(max(totals.get(name, 0), 0)) for name in VITAL_NAMES + INVENTORY_NAMES)
+    counted = sum(math.log1p(max(count, 0)) for count in achievements.values())
+    return float(accumulated + counted)
 
 
 def _object_class(obj):
@@ -275,15 +344,18 @@ def _timer(obj):
 
 
 @single_thread()  # one action at a time: see torch_threads.single_thread
-def run_episode(env, choose_action, seed, record_frames=False, max_steps=None):
+def run_episode(env, choose_action, seed, record_frames=False, max_steps=None,
+                frame_stride=1):
     """Play one episode and return ``(reached_goals, frames)``.
 
-    ``choose_action`` maps ``(map, features)`` to an action. ``frames`` holds a
-    picture of every step when ``record_frames`` is set and is empty otherwise.
-    If the agent dies, one black picture is added at the end. The episode ends
-    when the agent dies, after ``max_steps`` steps if that is given, or when
-    ``env`` reaches its own step limit.
+    ``choose_action`` maps ``(map, features)`` to an action. ``frames`` holds
+    the initial picture, every ``frame_stride``-th step, and the final step
+    when ``record_frames`` is set. If the agent dies, one black picture is
+    added at the end. The episode ends when the agent dies, after ``max_steps``
+    steps if that is given, or when ``env`` reaches its own step limit.
     """
+    if frame_stride < 1:
+        raise ValueError('frame_stride must be positive')
     maps, features = env.reset(seed)
     frames = [env.render()] if record_frames else []
     done = False
@@ -292,8 +364,10 @@ def run_episode(env, choose_action, seed, record_frames=False, max_steps=None):
         action = choose_action(maps, features)
         maps, features, done = env.step(action)
         steps += 1
-        if record_frames:
+        if record_frames and (steps % frame_stride == 0 or done):
             frames.append(env.render())
+    if record_frames and not done and steps % frame_stride:
+        frames.append(env.render())
     if record_frames and env.died():
         frames.append(np.zeros_like(frames[-1]))
     return env.reached_goals(), frames

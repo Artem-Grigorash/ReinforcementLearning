@@ -189,13 +189,13 @@ def train_actor_critic(
     with the advantage actor-critic.
 
     Given: the optimizer (AdamW for the parameters of both networks), the
-    random generator of the actions, the episodes of every iteration
-    (``rl.tasks.sample_episodes``), their steps as one batch and the values
+    random generator of the actions, the rollouts of every iteration
+    (``rl.tasks.sample_rollouts``), their steps as one batch and the values
     the critic predicts for them before the step (``predict_values``). Your
     part, for every iteration:
 
         1. the GAE advantages of every episode (``gae_advantages`` with the
-           values of its steps), put together in the order of the episodes
+           values of its steps), put together in the order of the rollouts
         2. the targets of the critic: the advantages plus the values
         3. normalize the advantages (not the targets): subtract their mean,
            divide by their standard deviation plus ``1e-8``
@@ -215,7 +215,7 @@ def train_actor_critic(
     Returns
     -------
     list of float
-        Mean total reward of the episodes of every iteration.
+        Mean total reward of the rollouts of every iteration.
     """
     generator = torch.Generator().manual_seed(seed)
     optimizer = torch.optim.AdamW(
@@ -225,16 +225,51 @@ def train_actor_critic(
     )
     history = []
     for iteration in range(iterations):
-        episodes = tasks.sample_episodes(
+        rollouts = tasks.sample_rollouts(
             task, policy, iteration, episodes_per_iteration, generator, episode_callbacks)
-        inputs, actions, legal_masks = tasks.stack_episodes(task, episodes)
+        inputs, actions, legal_masks = tasks.stack_rollouts(task, rollouts)
         values = predict_values(value_network, inputs)
         # The values of every episode: its steps are a slice of the batch.
-        ends = np.cumsum([len(episode["actions"]) for episode in episodes])
-        episode_values = np.split(values, ends[:-1])
+        ends = np.cumsum([len(rollout["actions"]) for rollout in rollouts])
+        rollout_values = np.split(values, ends[:-1])
         loss = 0.0
         ## YOUR CODE HERE
-        history.append(tasks.mean_return(episodes))
+        history.append(tasks.mean_return(rollouts))
         for callback in iteration_callbacks:
             callback(iteration + 1, history[-1], loss)
     return history
+
+
+def one_step_targets(rewards, values, lengths, gamma):
+    """Bootstrapped (one-step) targets ``r_t + gamma * V(s_{t+1})`` of every step.
+
+    The steps of several episodes come one after another; ``lengths`` holds
+    the number of steps of every episode. After the last step of an episode
+    there is nothing more to come: its ``V(s_{t+1})`` is 0. (An episode cut
+    off at the time limit is treated the same way, a simplification.)
+
+    Parameters
+    ----------
+    rewards : torch.Tensor
+        ``r_t`` of every step, shape ``(N,)``.
+    values : torch.Tensor
+        ``V(s_t)`` of every step, shape ``(N,)``.
+    lengths : sequence of int
+        Steps of every episode; they sum to ``N``.
+    gamma : float
+        Discount factor.
+
+    Returns
+    -------
+    torch.Tensor
+        Shape ``(N,)``, constants (no gradient flows out of them).
+
+    Examples
+    --------
+    >>> one_step_targets(torch.tensor([1.0, 0.0, 2.0]), torch.tensor([5.0, 3.0, 4.0]), [2, 1], gamma=0.5)
+    tensor([2.5000, 0.0000, 2.0000])
+    """
+    targets = torch.zeros_like(rewards)
+    ## YOUR CODE HERE
+    # The value of the next step of the same episode, 0 after its last step
+    return targets.detach()
